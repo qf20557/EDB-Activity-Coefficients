@@ -60,7 +60,7 @@ def init_studio_state(default_label="A", show_xerr=True, show_yerr=True, show_ba
         "ps_exp_comb_capsize": "2",
         "ps_exp_comb_capthick": "1.0",
         # p_vap band
-        "ps_exp_band_label": "p_vap range",
+        "ps_exp_band_label": r"$p^\circ$ uncertainty",
         "ps_exp_band_color": "grey",
         "ps_exp_band_alpha": "0.25",
         # Figure size
@@ -109,7 +109,7 @@ def _collect_options():
             size=5.0,
             bar_color="black",
             bar_alpha=1.0,
-            band_label="p_vap range",
+            band_label=r"$p^\circ$ uncertainty",
             band_color="grey",
             band_alpha=0.25,
             comb_color="red",
@@ -142,7 +142,7 @@ def _collect_options():
             bar_alpha=_num("ps_exp_bar_alpha", "Experiment error bar alpha"),
             comb_color=g("ps_exp_comb_color") or "red",
             comb_alpha=_num("ps_exp_comb_alpha", "Experiment combined bar alpha"),
-            band_label=g("ps_exp_band_label") or "p_vap range",
+            band_label=g("ps_exp_band_label") or r"$p^\circ$ uncertainty",
             band_color=g("ps_exp_band_color") or "grey",
             band_alpha=_num("ps_exp_band_alpha", "Experiment p_vap band alpha"),
             **bar_opts("bar", "radius bar"),
