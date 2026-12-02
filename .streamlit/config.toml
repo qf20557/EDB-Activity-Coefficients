@@ -1,6 +1,7 @@
 [server]
 maxUploadSize = 10240
 maxMessageSize = 1000
+runOnSave = true
 
 [browser]
 gatherUsageStats = false

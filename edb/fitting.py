@@ -90,12 +90,30 @@ def fit_trace(trace, lo=None, hi=None, scale=1.0):
     u, sw = (tb - t_lo) / span, np.sqrt(wb)
     offset, amps, _ = _solve_decays(u, rb, sw, DICT_TAUS)
     used = amps > 0
+    if not used.any():
+        w_sum = float(wb.sum())
+        u_mean = float(np.sum(wb * u) / w_sum)
+        r_mean = float(np.sum(wb * rb) / w_sum)
+        denom = float(np.sum(wb * (u - u_mean) ** 2))
+        slope = float(np.sum(wb * (u - u_mean) * (rb - r_mean)) / denom) if denom > 0 else 0.0
+        if slope > 0:
+            raise ValueError(
+                "Radius is growing (increasing) over this time region. The monotone convex evaporation model only "
+                "fits decreasing traces — choose an evaporating fit region or cull late high-radius points."
+            )
+        raise ValueError(
+            "Radius is flat (not decreasing) over this time region. The monotone convex evaporation model requires "
+            "a decaying trace — choose an evaporating fit region."
+        )
     taus = DICT_TAUS[used]
     amps = amps[used]
 
     def func(time):
         uu = (np.asarray(time, dtype=float) - t_lo) / span
-        return offset + sum(a * np.exp(-uu / g) for a, g in zip(amps, taus))
+        out = np.full(uu.shape, offset, dtype=float)
+        for a, g in zip(amps, taus):
+            out = out + a * np.exp(-uu / g)
+        return out
 
     terms = " + ".join(f"{a:.6g}·exp(-t/{g * span:.6g} s)" for a, g in zip(amps, taus))
     detail = f"r(t) = {offset:.8g} + {terms}  (plateau and amplitudes constrained ≥ 0)"

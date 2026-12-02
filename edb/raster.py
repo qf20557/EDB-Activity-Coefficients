@@ -13,7 +13,7 @@ from PIL import Image
 import plotly.graph_objects as go
 
 from . import config
-from .fast import error_envelope_fast, project_points_fast
+from .fast import error_bars_mask_fast, project_points_fast, stamp_cross_fast
 from .fitting import fit_curve
 from .mfs import bin_edges
 
@@ -26,34 +26,10 @@ RGB_GREEN = (44, 160, 44)
 
 
 def _stamp_grid(grid, vis_count):
-    """Apply an adaptive crisp marker stamp on the (H, W) count grid so sparse views show sharp 'x' markers and
-    multi-million-point views keep isolated 1-point spikes clearly visible without bloating dense regions."""
-    h, w = grid.shape
+    """Stamp crisp 5px diagonal 'x' cross markers onto the (H, W) count grid (pure scatter, no connecting lines)."""
     if vis_count == 0:
         return grid.astype(np.float32)
-    src = grid.astype(np.float32)
-    if vis_count <= 30_000:
-        # Crisp 5x5 'x' cross marker
-        pad = np.pad(src, 2, mode="constant")
-        out = pad[2:2 + h, 2:2 + w].copy()
-        for d in (-2, -1, 1, 2):
-            wgt = 0.85 if abs(d) == 1 else 0.65
-            out = np.maximum(out, pad[2 + d:2 + d + h, 2 + d:2 + d + w] * wgt)
-            out = np.maximum(out, pad[2 + d:2 + d + h, 2 - d:2 - d + w] * wgt)
-        return out
-    if vis_count <= 400_000:
-        # Crisp 3x3 'x' cross marker
-        pad = np.pad(src, 1, mode="constant")
-        out = pad[1:1 + h, 1:1 + w].copy()
-        for dy, dx in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
-            out = np.maximum(out, pad[1 + dy:1 + dy + h, 1 + dx:1 + dx + w] * 0.8)
-        return out
-    # Millions of points: 3x3 '+' soft halo so 1-point outlier spikes remain unmistakable while dense core stays sharp
-    pad = np.pad(src, 1, mode="constant")
-    out = pad[1:1 + h, 1:1 + w].copy()
-    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-        out = np.maximum(out, pad[1 + dy:1 + dy + h, 1 + dx:1 + dx + w] * 0.6)
-    return out
+    return stamp_cross_fast(grid, 5)
 
 
 def _composite_over(dst, rgb, alpha_u8):
@@ -86,20 +62,21 @@ def _density_alpha(stamped):
     return alpha
 
 
-def render_trace_png(trace, x_lo, x_hi, y_lo, y_hi, layers, squared=False, err_spec=None,
+def render_trace_png(trace, x_lo, x_hi, y_lo, y_hi, layers, squared=False, err_spec=None, log_x=False,
                      width=config.RASTER_WIDTH, height=config.RASTER_HEIGHT):
     """Render ALL retained points of `trace` for `layers` = [(scale, rgb), ...] into a base64 PNG data URI.
     Returns (data_uri, visible_points_count)."""
     cache_key = (
         id(trace),
         trace.version,
-        round(float(x_lo), 9),
-        round(float(x_hi), 9),
-        round(float(y_lo), 9),
-        round(float(y_hi), 9),
+        f"{float(x_lo):.9g}",
+        f"{float(x_hi):.9g}",
+        f"{float(y_lo):.9g}",
+        f"{float(y_hi):.9g}",
         bool(squared),
+        bool(log_x),
         tuple((round(float(s), 8), rgb) for s, rgb in layers),
-        None if err_spec is None else (round(float(err_spec[0]), 8), round(float(err_spec[1]), 8)),
+        None if err_spec is None else (round(float(err_spec[0]), 8), round(float(err_spec[1]), 8), err_spec[2]),
         int(width),
         int(height),
     )
@@ -111,20 +88,17 @@ def render_trace_png(trace, x_lo, x_hi, y_lo, y_hi, layers, squared=False, err_s
     rgba = np.zeros((height, width, 4), dtype=np.uint8)
 
     if err_spec is not None:
-        err_scale, sigma = err_spec
-        env = error_envelope_fast(trace, x_lo, x_hi, y_lo, y_hi, err_scale, sigma, squared, width, height)
-        if env is not None:
-            col_top, col_bot = env
-            err_alpha = np.zeros((height, width), dtype=np.uint8)
-            valid_cols = np.flatnonzero(col_bot >= col_top)
-            for px in valid_cols:
-                err_alpha[col_top[px]:col_bot[px] + 1, px] = 75
-            _composite_over(rgba, RGB_BLUE, err_alpha)
+        err_scale, sigma, err_rgb = err_spec
+        err_mask = error_bars_mask_fast(trace, x_lo, x_hi, y_lo, y_hi, err_scale, sigma, squared,
+                                        log_x=log_x, width=width, height=height)
+        if err_mask is not None and err_mask.any():
+            err_alpha = np.where(err_mask, np.uint8(75), np.uint8(0))
+            _composite_over(rgba, err_rgb, err_alpha)
 
     vis_max = 0
     for scale, rgb in layers:
         grid, vis = project_points_fast(trace, x_lo, x_hi, y_lo, y_hi, scale=scale, squared=squared,
-                                        width=width, height=height)
+                                        log_x=log_x, width=width, height=height)
         vis_max = max(vis_max, vis)
         if vis > 0:
             stamped = _stamp_grid(grid, vis)
@@ -141,9 +115,40 @@ def render_trace_png(trace, x_lo, x_hi, y_lo, y_hi, layers, squared=False, err_s
     return uri, vis_max
 
 
-def compute_auto_bounds(trace, scales, squared=False, extra_xy=(), sigma=0.0, user_limits=(None, None, None, None)):
+def _min_positive_time(trace, lo=None, hi=None):
+    """Smallest strictly positive retained time in [lo, hi], or None if none exist."""
+    if trace is None or trace.count == 0:
+        return None
+    if trace.sorted:
+        idx0 = int(np.searchsorted(trace.t, 0.0, "right"))
+        start, stop = trace.window(lo, hi)
+        a = max(start, idx0)
+        if a >= stop:
+            return None
+        sub = trace.keep[a:stop]
+        if not sub.any():
+            return None
+        return float(trace.t[a + int(sub.argmax())])
+    best = math.inf
+    for tt, _ in trace.blocks(lo, hi):
+        pos = tt[tt > 0.0]
+        if len(pos):
+            m = float(pos.min())
+            if m < best:
+                best = m
+    return None if not math.isfinite(best) else best
+
+
+def compute_auto_bounds(trace, scales, squared=False, extra_xy=(), sigma=0.0,
+                        user_limits=(None, None, None, None), log_x=False):
     """Compute (x_lo, x_hi, y_lo, y_hi) spanning all retained points + optional extra curves, respecting user limits."""
     ux_lo, ux_hi, uy_lo, uy_hi = user_limits
+    if log_x:
+        if ux_lo is not None and ux_lo <= 0:
+            ux_lo = None
+        if ux_hi is not None and ux_hi <= 0:
+            ux_hi = None
+
     xs_lo, xs_hi, ys_lo, ys_hi = [], [], [], []
 
     if trace is not None and trace.count > 0:
@@ -151,8 +156,15 @@ def compute_auto_bounds(trace, scales, squared=False, extra_xy=(), sigma=0.0, us
         if cnt == 0:
             cnt, t_min, t_max, r_min, r_max = trace.bounds()
         if cnt > 0:
-            xs_lo.append(t_min)
-            xs_hi.append(t_max)
+            if log_x:
+                pos_min = _min_positive_time(trace, ux_lo, ux_hi) or _min_positive_time(trace)
+                if pos_min is not None:
+                    xs_lo.append(pos_min)
+                if t_max > 0:
+                    xs_hi.append(t_max)
+            else:
+                xs_lo.append(t_min)
+                xs_hi.append(t_max)
             for s in scales:
                 lo_r = max(0.0, r_min * s - sigma) if sigma > 0 else r_min * s
                 hi_r = r_max * s + sigma if sigma > 0 else r_max * s
@@ -164,6 +176,8 @@ def compute_auto_bounds(trace, scales, squared=False, extra_xy=(), sigma=0.0, us
             ex_x = np.asarray(ex_x, dtype=float)
             ex_y = np.asarray(ex_y, dtype=float)
             finite = np.isfinite(ex_x) & np.isfinite(ex_y)
+            if log_x:
+                finite &= ex_x > 0.0
             if ux_lo is not None:
                 finite &= ex_x >= ux_lo
             if ux_hi is not None:
@@ -174,14 +188,26 @@ def compute_auto_bounds(trace, scales, squared=False, extra_xy=(), sigma=0.0, us
                 ys_lo.append(float(ex_y[finite].min()))
                 ys_hi.append(float(ex_y[finite].max()))
 
-    x_lo = min(xs_lo) if xs_lo else 0.0
-    x_hi = max(xs_hi) if xs_hi else 1.0
+    if log_x:
+        x_lo = min(xs_lo) if xs_lo else 1.0
+        x_hi = max(xs_hi) if xs_hi else 10.0
+        if x_lo <= 0.0:
+            x_lo = 1e-3
+        if x_hi <= x_lo:
+            x_hi = x_lo * 10.0
+        log_lo, log_hi = math.log10(x_lo), math.log10(x_hi)
+        log_span = max(log_hi - log_lo, 0.1)
+        x_lo = 10.0 ** (log_lo - 0.02 * log_span)
+        x_hi = 10.0 ** (log_hi + 0.02 * log_span)
+    else:
+        x_lo = min(xs_lo) if xs_lo else 0.0
+        x_hi = max(xs_hi) if xs_hi else 1.0
+        x_span = max(x_hi - x_lo, 1e-9)
+        x_lo, x_hi = x_lo - 0.02 * x_span, x_hi + 0.02 * x_span
+
     y_lo = min(ys_lo) if ys_lo else 0.0
     y_hi = max(ys_hi) if ys_hi else 1.0
-
-    x_span = max(x_hi - x_lo, 1e-9)
     y_span = max(y_hi - y_lo, 1e-9)
-    x_lo, x_hi = x_lo - 0.02 * x_span, x_hi + 0.02 * x_span
     y_lo, y_hi = y_lo - 0.04 * y_span, y_hi + 0.04 * y_span
 
     if ux_lo is not None:
@@ -194,13 +220,13 @@ def compute_auto_bounds(trace, scales, squared=False, extra_xy=(), sigma=0.0, us
         y_hi = uy_hi
 
     if x_hi <= x_lo:
-        x_hi = x_lo + 1.0
+        x_hi = x_lo * 10.0 if log_x else x_lo + 1.0
     if y_hi <= y_lo:
         y_hi = y_lo + 1.0
     return float(x_lo), float(x_hi), float(y_lo), float(y_hi)
 
 
-def _base_figure(x_lo, x_hi, y_lo, y_hi, xlabel, ylabel, title, select_horizontal=False, nonce=0):
+def _base_figure(x_lo, x_hi, y_lo, y_hi, xlabel, ylabel, title, select_horizontal=False, nonce=0, log_x=False):
     fig = go.Figure()
     # Invisible 2-point anchor trace so Plotly box/horizontal selection always emits box coordinates with ~0 payload
     fig.add_trace(
@@ -215,11 +241,13 @@ def _base_figure(x_lo, x_hi, y_lo, y_hi, xlabel, ylabel, title, select_horizonta
             meta=nonce,
         )
     )
+    x_range = [math.log10(x_lo), math.log10(x_hi)] if log_x else [x_lo, x_hi]
     fig.update_layout(
         title=dict(text=title, font=dict(size=13)),
         xaxis=dict(
             title=xlabel,
-            range=[x_lo, x_hi],
+            type="log" if log_x else "linear",
+            range=x_range,
             showgrid=True,
             gridcolor="rgba(0,0,0,0.12)",
             zeroline=False,
@@ -246,19 +274,22 @@ def _base_figure(x_lo, x_hi, y_lo, y_hi, xlabel, ylabel, title, select_horizonta
         margin=dict(l=65, r=20, t=42, b=52),
         height=520,
         legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.01,
+            orientation="v",
+            yanchor="top",
+            y=0.98,
             xanchor="right",
-            x=1.0,
-            bgcolor="rgba(255,255,255,0.8)",
+            x=0.99,
+            bgcolor="rgba(255,255,255,0.85)",
+            bordercolor="rgba(0,0,0,0.2)",
+            borderwidth=1,
             font=dict(size=12),
         ),
     )
     return fig
 
 
-def build_stage1_figure(store, fit, squared, use_err, show_raw, show_corr, factor, fit_scale, mode, limits, nonce=0):
+def build_stage1_figure(store, fit, squared, use_err, show_raw, show_corr, factor, fit_scale, mode, limits, nonce=0,
+                        show_point_err=False, log_x=False):
     """Build the interactive Stage 1 Plotly figure with all retained points rasterized onto the plot."""
     if not (show_raw or show_corr):
         show_raw = True
@@ -274,20 +305,50 @@ def build_stage1_figure(store, fit, squared, use_err, show_raw, show_corr, facto
     extra_xy = []
     fit_x = fit_y = fit_lo_band = fit_hi_band = None
     if fit is not None:
-        fit_x, fit_r, fit_r2 = fit_curve(fit, points=800)
+        if log_x:
+            if fit["hi"] > 0.0:
+                if fit["lo"] > 0.0:
+                    lo_pos = float(fit["lo"])
+                else:
+                    cands = []
+                    min_p = _min_positive_time(store)
+                    if min_p is not None and min_p < fit["hi"]:
+                        cands.append(min_p)
+                    if limits[0] is not None and 0.0 < limits[0] < fit["hi"]:
+                        cands.append(float(limits[0]))
+                    lo_pos = min(cands) if cands else float(fit["hi"]) * 1e-4
+                fit_x = np.geomspace(lo_pos, float(fit["hi"]), 800) if lo_pos < fit["hi"] else np.array([float(fit["hi"])])
+                fit_r = np.asarray(fit["func"](fit_x), dtype=float)
+                fit_r2 = fit_r ** 2
+            else:
+                fit_x = fit_r = fit_r2 = np.empty(0, dtype=float)
+        else:
+            fit_x, fit_r, fit_r2 = fit_curve(fit, points=800)
         fit_y = fit_r2 if squared else fit_r
-        extra_xy.append((fit_x, fit_y))
-        if use_err:
-            sig = config.RADIUS_UNCERTAINTY_UM * fit["scale"]
-            lo_r, hi_r = np.clip(fit_r - sig, 0.0, None), fit_r + sig
-            fit_lo_band = lo_r ** 2 if squared else lo_r
-            fit_hi_band = hi_r ** 2 if squared else hi_r
-            extra_xy.extend([(fit_x, fit_lo_band), (fit_x, fit_hi_band)])
+        if len(fit_x):
+            extra_xy.append((fit_x, fit_y))
+            if use_err:
+                sig = config.RADIUS_UNCERTAINTY_UM * fit["scale"]
+                lo_r, hi_r = np.clip(fit_r - sig, 0.0, None), fit_r + sig
+                fit_lo_band = lo_r ** 2 if squared else lo_r
+                fit_hi_band = hi_r ** 2 if squared else hi_r
+                extra_xy.extend([(fit_x, fit_lo_band), (fit_x, fit_hi_band)])
 
-    err_sigma = config.RADIUS_UNCERTAINTY_UM * fit_scale if use_err else 0.0
+    err_sigma = config.RADIUS_UNCERTAINTY_UM * fit_scale if (use_err and show_point_err) else 0.0
     x_lo, x_hi, y_lo, y_hi = compute_auto_bounds(
-        store, scales, squared=squared, extra_xy=extra_xy, sigma=err_sigma, user_limits=limits
+        store, scales, squared=squared, extra_xy=extra_xy, sigma=err_sigma, user_limits=limits, log_x=log_x
     )
+
+    if log_x:
+        x_div = 1.0
+        x_disp_lo, x_disp_hi = x_lo, x_hi
+        img_x, img_sizex = math.log10(x_lo), math.log10(x_hi) - math.log10(x_lo)
+        xlabel = "Log time since first point (s)"
+    else:
+        x_div = 1000.0 if x_hi > 1000.0 else 1.0
+        x_disp_lo, x_disp_hi = x_lo / x_div, x_hi / x_div
+        img_x, img_sizex = x_disp_lo, x_disp_hi - x_disp_lo
+        xlabel = "Time since first point (1000s of S)" if x_div != 1.0 else "Time since first point (s)"
 
     name = "Corrected radius" if show_corr and not show_raw else "Radius"
     ylabel = f"{name}² (µm²)" if squared else f"{name} (µm)"
@@ -299,25 +360,32 @@ def build_stage1_figure(store, fit, squared, use_err, show_raw, show_corr, facto
         title = "EDB evaporation — no data loaded"
 
     fig = _base_figure(
-        x_lo, x_hi, y_lo, y_hi,
-        xlabel="Time since first point (s)",
+        x_disp_lo, x_disp_hi, y_lo, y_hi,
+        xlabel=xlabel,
         ylabel=ylabel,
         title=title,
         select_horizontal=(mode == "fit"),
         nonce=nonce,
+        log_x=log_x,
     )
 
     if store is not None and store.count > 0:
-        err_spec = (fit_scale, config.RADIUS_UNCERTAINTY_UM * fit_scale) if use_err else None
-        uri, _ = render_trace_png(store, x_lo, x_hi, y_lo, y_hi, layers, squared=squared, err_spec=err_spec)
+        err_rgb = RGB_GREEN if show_corr else RGB_BLUE
+        err_spec = (
+            (fit_scale, config.RADIUS_UNCERTAINTY_UM * fit_scale, err_rgb)
+            if (use_err and show_point_err)
+            else None
+        )
+        uri, _ = render_trace_png(store, x_lo, x_hi, y_lo, y_hi, layers, squared=squared,
+                                  err_spec=err_spec, log_x=log_x)
         fig.add_layout_image(
             dict(
                 source=uri,
                 xref="x",
                 yref="y",
-                x=x_lo,
+                x=img_x,
                 y=y_hi,
-                sizex=x_hi - x_lo,
+                sizex=img_sizex,
                 sizey=y_hi - y_lo,
                 sizing="stretch",
                 layer="below",
@@ -341,36 +409,48 @@ def build_stage1_figure(store, fit, squared, use_err, show_raw, show_corr, facto
             )
 
     if fit is not None:
-        if use_err and fit_lo_band is not None:
+        if log_x:
+            pos = fit_x > 0.0
+            fit_x_disp = fit_x[pos]
+            fit_y_disp = fit_y[pos]
+            fit_lo_disp = fit_lo_band[pos] if fit_lo_band is not None else None
+            fit_hi_disp = fit_hi_band[pos] if fit_hi_band is not None else None
+        else:
+            fit_x_disp = fit_x / x_div
+            fit_y_disp = fit_y
+            fit_lo_disp = fit_lo_band
+            fit_hi_disp = fit_hi_band
+        if len(fit_x_disp):
+            if use_err and fit_lo_disp is not None:
+                fig.add_trace(
+                    go.Scatter(
+                        x=fit_x_disp, y=fit_hi_disp, mode="lines",
+                        line=dict(width=0), hoverinfo="skip", showlegend=False,
+                    )
+                )
+                fig.add_trace(
+                    go.Scatter(
+                        x=fit_x_disp, y=fit_lo_disp, mode="lines",
+                        line=dict(width=0), fill="tonexty",
+                        fillcolor="rgba(214, 39, 40, 0.22)",
+                        hoverinfo="skip", name="Fit ± uncertainty",
+                    )
+                )
             fig.add_trace(
                 go.Scatter(
-                    x=fit_x, y=fit_hi_band, mode="lines",
-                    line=dict(width=0), hoverinfo="skip", showlegend=False,
+                    x=fit_x_disp,
+                    y=fit_y_disp,
+                    mode="lines",
+                    line=dict(color="#d62728", width=2.2),
+                    name="Monotone convex fit",
                 )
             )
-            fig.add_trace(
-                go.Scatter(
-                    x=fit_x, y=fit_lo_band, mode="lines",
-                    line=dict(width=0), fill="tonexty",
-                    fillcolor="rgba(214, 39, 40, 0.22)",
-                    hoverinfo="skip", name="Fit ± uncertainty",
-                )
-            )
-        fig.add_trace(
-            go.Scatter(
-                x=fit_x,
-                y=fit_y,
-                mode="lines",
-                line=dict(color="#d62728", width=2.2),
-                name="Monotone convex fit",
-            )
-        )
 
-    return fig
+    return fig, x_div
 
 
 def build_stage2_figure(edb, edb_scale, fit_t, fit_r2, sigma, interval_lo, interval_hi, bin_width, mode, limits,
-                        nonce=0):
+                        nonce=0, log_x=False):
     """Build the interactive Stage 2 Plotly figure with all cleaned EDB points and fit + bin edges."""
     extra_xy = []
     fit_lo_band = fit_hi_band = None
@@ -383,8 +463,20 @@ def build_stage2_figure(edb, edb_scale, fit_t, fit_r2, sigma, interval_lo, inter
             extra_xy.extend([(fit_t, fit_lo_band), (fit_t, fit_hi_band)])
 
     x_lo, x_hi, y_lo, y_hi = compute_auto_bounds(
-        edb, [edb_scale] if edb is not None else [], squared=True, extra_xy=extra_xy, user_limits=limits
+        edb, [edb_scale] if edb is not None else [], squared=True, extra_xy=extra_xy,
+        user_limits=limits, log_x=log_x
     )
+
+    if log_x:
+        x_div = 1.0
+        x_disp_lo, x_disp_hi = x_lo, x_hi
+        img_x, img_sizex = math.log10(x_lo), math.log10(x_hi) - math.log10(x_lo)
+        xlabel = "Log time (s)"
+    else:
+        x_div = 1000.0 if x_hi > 1000.0 else 1.0
+        x_disp_lo, x_disp_hi = x_lo / x_div, x_hi / x_div
+        img_x, img_sizex = x_disp_lo, x_disp_hi - x_disp_lo
+        xlabel = "Time (1000s of S)" if x_div != 1.0 else "Time (s)"
 
     if edb is not None:
         title = f"Radius² vs time — {edb.count:,} cleaned EDB points (all plotted)"
@@ -394,24 +486,25 @@ def build_stage2_figure(edb, edb_scale, fit_t, fit_r2, sigma, interval_lo, inter
         title = "Radius² vs time — load fit or press Next on stage 1"
 
     fig = _base_figure(
-        x_lo, x_hi, y_lo, y_hi,
-        xlabel="Time (s)",
+        x_disp_lo, x_disp_hi, y_lo, y_hi,
+        xlabel=xlabel,
         ylabel="Radius² (µm²)",
         title=title,
         select_horizontal=(mode == "select"),
         nonce=nonce,
+        log_x=log_x,
     )
 
     if edb is not None and edb.count > 0:
-        uri, _ = render_trace_png(edb, x_lo, x_hi, y_lo, y_hi, [(edb_scale, RGB_BLUE)], squared=True)
+        uri, _ = render_trace_png(edb, x_lo, x_hi, y_lo, y_hi, [(edb_scale, RGB_BLUE)], squared=True, log_x=log_x)
         fig.add_layout_image(
             dict(
                 source=uri,
                 xref="x",
                 yref="y",
-                x=x_lo,
+                x=img_x,
                 y=y_hi,
-                sizex=x_hi - x_lo,
+                sizex=img_sizex,
                 sizey=y_hi - y_lo,
                 sizing="stretch",
                 layer="below",
@@ -420,7 +513,7 @@ def build_stage2_figure(edb, edb_scale, fit_t, fit_r2, sigma, interval_lo, inter
         fig.add_trace(
             go.Scatter(
                 x=[None], y=[None], mode="markers",
-                marker=dict(symbol="x", size=7, color="#1f77b4"),
+                marker=dict(symbol="x", size=8, color="#1f77b4"),
                 name="EDB data (cleaned)",
             )
         )
@@ -429,9 +522,9 @@ def build_stage2_figure(edb, edb_scale, fit_t, fit_r2, sigma, interval_lo, inter
     if fit_t is not None and interval_lo is not None and interval_hi is not None:
         try:
             edges = bin_edges(interval_lo, interval_hi, bin_width)
-            vis_edges = edges[(edges >= x_lo) & (edges <= x_hi)]
+            vis_edges = edges[(edges >= x_lo) & (edges <= x_hi) & ((edges > 0.0) if log_x else True)]
             if len(vis_edges):
-                ex = np.repeat(vis_edges, 3).astype(float)
+                ex = np.repeat(vis_edges / x_div, 3).astype(float)
                 ey = np.empty(3 * len(vis_edges), dtype=float)
                 ey[0::3], ey[1::3], ey[2::3] = y_lo, y_hi, math.nan
                 ex[2::3] = math.nan
@@ -446,27 +539,56 @@ def build_stage2_figure(edb, edb_scale, fit_t, fit_r2, sigma, interval_lo, inter
             pass
 
     if fit_t is not None and len(fit_t):
-        if sigma and fit_lo_band is not None:
+        if log_x:
+            pos = fit_t > 0.0
+            fit_t_disp = fit_t[pos]
+            fit_r2_disp = fit_r2[pos]
+            fit_lo_disp = fit_lo_band[pos] if fit_lo_band is not None else None
+            fit_hi_disp = fit_hi_band[pos] if fit_hi_band is not None else None
+            # If the fit starts at t <= 0 and positive data exists before fit_t[1], bridge smoothly across early decades
+            if len(fit_t) >= 2 and fit_t[0] <= 0.0 < fit_t[1]:
+                cands = []
+                min_p = _min_positive_time(edb)
+                if min_p is not None and min_p < fit_t[1]:
+                    cands.append(min_p)
+                if limits[0] is not None and 0.0 < limits[0] < fit_t[1]:
+                    cands.append(float(limits[0]))
+                if cands:
+                    bridge_lo = max(min(cands), x_lo)
+                    if 0.0 < bridge_lo < fit_t[1]:
+                        bt = np.geomspace(bridge_lo, float(fit_t[1]), 24)[:-1]
+                        fit_t_disp = np.concatenate([bt, fit_t_disp])
+                        fit_r2_disp = np.concatenate([np.interp(bt, fit_t[:2], fit_r2[:2]), fit_r2_disp])
+                        if fit_lo_disp is not None:
+                            fit_lo_disp = np.concatenate([np.interp(bt, fit_t[:2], fit_lo_band[:2]), fit_lo_disp])
+                            fit_hi_disp = np.concatenate([np.interp(bt, fit_t[:2], fit_hi_band[:2]), fit_hi_disp])
+        else:
+            fit_t_disp = fit_t / x_div
+            fit_r2_disp = fit_r2
+            fit_lo_disp = fit_lo_band
+            fit_hi_disp = fit_hi_band
+        if len(fit_t_disp):
+            if sigma and fit_lo_disp is not None:
+                fig.add_trace(
+                    go.Scatter(
+                        x=fit_t_disp, y=fit_hi_disp, mode="lines",
+                        line=dict(width=0), hoverinfo="skip", showlegend=False,
+                    )
+                )
+                fig.add_trace(
+                    go.Scatter(
+                        x=fit_t_disp, y=fit_lo_disp, mode="lines",
+                        line=dict(width=0), fill="tonexty",
+                        fillcolor="rgba(214, 39, 40, 0.20)",
+                        hoverinfo="skip", name=f"Fit ± {sigma:.3g} µm radius",
+                    )
+                )
             fig.add_trace(
                 go.Scatter(
-                    x=fit_t, y=fit_hi_band, mode="lines",
-                    line=dict(width=0), hoverinfo="skip", showlegend=False,
+                    x=fit_t_disp, y=fit_r2_disp, mode="lines",
+                    line=dict(color="#d62728", width=2.4),
+                    name="Fit",
                 )
             )
-            fig.add_trace(
-                go.Scatter(
-                    x=fit_t, y=fit_lo_band, mode="lines",
-                    line=dict(width=0), fill="tonexty",
-                    fillcolor="rgba(214, 39, 40, 0.20)",
-                    hoverinfo="skip", name=f"Fit ± {sigma:.3g} µm radius",
-                )
-            )
-        fig.add_trace(
-            go.Scatter(
-                x=fit_t, y=fit_r2, mode="lines",
-                line=dict(color="#d62728", width=2.4),
-                name="Fit",
-            )
-        )
 
-    return fig
+    return fig, x_div

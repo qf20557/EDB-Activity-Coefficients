@@ -7,6 +7,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOUNDS_PATH = ROOT / "compounds.json"
+PRESETS_PATH = ROOT / "Activity Coefficient Solutions.xlsx"
 
 # Big data: traces are read, fitted, culled, rasterized and saved block by block, never copied whole
 READ_BLOCK_BYTES = 16 << 20  # raw files are parsed in blocks of this many bytes
@@ -15,8 +16,8 @@ CHUNK_ROWS = 1 << 20  # rows per block for in-memory work
 WRITE_ROWS = 250_000  # rows per block when saving (sets how often progress and Cancel are checked)
 
 # All-points raster canvas resolution (every retained point is projected onto this grid, zero decimation)
-RASTER_WIDTH = 1800
-RASTER_HEIGHT = 800
+RASTER_WIDTH = 1600
+RASTER_HEIGHT = 600
 
 # Stage 1 (EDB Plotter)
 RADIUS_UNCERTAINTY_UM = 0.1

@@ -13,6 +13,7 @@ from ..config import COMPOUNDS_PATH, CSV_COLUMNS, RADIUS_UNCERTAINTY_UM
 from ..fit_io import clean_fit_arrays, read_edb_csv, read_fit_csv
 from ..mfs import auto_bin_count, interval_results, make_mfs_function
 from ..parsing import parse_bin_width, parse_limits, parse_number
+from ..presets import load_solution_presets
 from ..raster import build_stage2_figure
 from ..trace import Trace
 from .widgets import ask_open_files, ask_save_file, extract_selection_box, match_compound
@@ -25,9 +26,9 @@ S2_MODES = {
 
 def init_stage2_state(compounds):
     names = list(compounds)
-    def_a = match_compound(compounds, "Malonic acid") if names else ""
-    def_b = match_compound(compounds, "Tween 20") if names else ""
-    def_s = match_compound(compounds, "Water") if names else ""
+    def_a = match_compound(compounds, "malonic acid") if names else ""
+    def_b = match_compound(compounds, "tween-20") if names else ""
+    def_s = match_compound(compounds, "water") if names else ""
     defaults = {
         "s2_t": None,
         "s2_r2": None,
@@ -51,7 +52,9 @@ def init_stage2_state(compounds):
         "s2_ymin": "",
         "s2_ymax": "",
         "s2_mode": "select",
+        "s2_log_x": False,
         "s2_nonce": 0,
+        "s2_x_div": 1.0,
         "s2_source": "No data yet: press Next on stage 1, or load a fit CSV and a cleaned EDB file.",
         "s2_status": "",
     }
@@ -223,7 +226,8 @@ def _on_s2_plot_select():
     st.session_state["s2_nonce"] += 1
     if box is None:
         return
-    xmin, xmax, ymin, ymax = box
+    x_div = float(st.session_state.get("s2_x_div", 1.0))
+    xmin, xmax, ymin, ymax = box[0] * x_div, box[1] * x_div, box[2], box[3]
     mode = st.session_state["s2_mode"]
     t = st.session_state["s2_t"]
     if mode == "select":
@@ -367,12 +371,44 @@ def render_mfs_stage(compounds, on_back_stage, on_next_stage):
     _render_stage2_interactive(compounds)
 
 
+def _apply_s2_preset(preset, compounds):
+    st.session_state["s2_comp_a"] = match_compound(compounds, preset["volatile"])
+    st.session_state["s2_comp_b"] = match_compound(compounds, preset["involatile"])
+    st.session_state["s2_comp_s"] = match_compound(compounds, preset["solvent"])
+    st.session_state["s2_mass_a"] = preset["mass_a"]
+    st.session_state["s2_mass_b"] = preset["mass_b"]
+    st.session_state["s2_mass_s"] = preset["mass_s"]
+    st.session_state["s2_rows"] = []
+
+
 @st.fragment
 def _render_stage2_interactive(compounds):
     names = list(compounds)
+    presets, preset_err = [], None
+    try:
+        presets = load_solution_presets()
+    except Exception as err:
+        preset_err = str(err)
 
     with st.container(border=True):
-        st.markdown("##### Initial (wet) droplet composition")
+        h1, h2 = st.columns([3.5, 1.0], vertical_alignment="center")
+        h1.markdown("##### Initial (wet) droplet composition")
+        with h2:
+            with st.popover("Select Preset", width="stretch"):
+                if preset_err:
+                    st.error(preset_err)
+                elif not presets:
+                    st.caption("No presets found in Activity Coefficient Solutions.xlsx.")
+                else:
+                    st.caption("Choose a solution from Activity Coefficient Solutions.xlsx:")
+                    for idx, preset in enumerate(presets):
+                        st.button(
+                            preset["label"],
+                            key=f"s2_preset_{idx}",
+                            on_click=_apply_s2_preset,
+                            args=(preset, compounds),
+                            width="stretch",
+                        )
         c1, c2, c3 = st.columns(3, gap="medium")
         with c1:
             st.selectbox("A: evaporating", options=names, key="s2_comp_a")
@@ -409,7 +445,7 @@ def _render_stage2_interactive(compounds):
         st.warning(model_note)
 
     with st.container(border=True):
-        mc1, mc2, ax_col = st.columns([1.4, 0.65, 2.2], vertical_alignment="center")
+        mc1, mc_log, mc2, ax_col = st.columns([1.25, 0.7, 0.65, 2.0], vertical_alignment="center")
         with mc1:
             st.radio(
                 "Plot mode",
@@ -418,6 +454,8 @@ def _render_stage2_interactive(compounds):
                 horizontal=True,
                 key="s2_mode",
             )
+        with mc_log:
+            st.checkbox("Log time (s)", key="s2_log_x")
         with mc2:
             st.button("Reset view", key="s2_reset_view", on_click=_reset_s2_zoom, width="stretch")
         with ax_col:
@@ -440,7 +478,7 @@ def _render_stage2_interactive(compounds):
     except ValueError:
         int_lo = int_hi = b_width = None
 
-    fig = build_stage2_figure(
+    fig, x_div = build_stage2_figure(
         edb=st.session_state["s2_edb"],
         edb_scale=st.session_state["s2_edb_scale"],
         fit_t=st.session_state["s2_t"],
@@ -452,7 +490,9 @@ def _render_stage2_interactive(compounds):
         mode=st.session_state["s2_mode"],
         limits=limits,
         nonce=st.session_state["s2_nonce"],
+        log_x=st.session_state["s2_log_x"],
     )
+    st.session_state["s2_x_div"] = x_div
 
     st.plotly_chart(
         fig,

@@ -38,7 +38,9 @@ def init_stage1_state():
         "s1_store": None,
         "s1_fit": None,
         "s1_squared": False,
+        "s1_log_x": False,
         "s1_use_err": False,
+        "s1_show_point_err": False,
         "s1_compound": "",
         "s1_allow_no_ri": False,
         "s1_show_raw": True,
@@ -51,11 +53,13 @@ def init_stage1_state():
         "s1_ymin": "",
         "s1_ymax": "",
         "s1_nonce": 0,
+        "s1_x_div": 1.0,
         "s1_status": (
             "Add raw EDB files or cleaned data (in acquisition order), then click Load / plot. "
             "Files of several GB are supported and all points are plotted."
         ),
         "s1_fit_text": "Fit: none yet.",
+        "s1_fit_error": None,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -94,6 +98,7 @@ def _run_fit(compounds):
         fit = fit_trace(store, lo, hi, scale)
         fit["scale"] = scale
         st.session_state["s1_fit"] = fit
+        st.session_state["s1_fit_error"] = None
         basis = "corrected radius" if scale != 1.0 else "radius"
         st.session_state["s1_fit_text"] = (
             f"{fit['label']} to {basis}, {fit['lo']:.6g}-{fit['hi']:.6g} s, {fit['n']:,} retained points. "
@@ -101,7 +106,8 @@ def _run_fit(compounds):
         )
     except ValueError as err:
         st.session_state["s1_fit"] = None
-        st.session_state["s1_fit_text"] = f"Fit failed: {err}"
+        st.session_state["s1_fit_error"] = f"Fit failed: {err}"
+        st.session_state["s1_fit_text"] = ""
 
 
 def _on_basis_or_compound_change(compounds):
@@ -168,7 +174,8 @@ def _on_plot_select(compounds):
     store = st.session_state["s1_store"]
     if box is None or store is None:
         return
-    xmin, xmax, ymin, ymax = box
+    x_div = float(st.session_state.get("s1_x_div", 1.0))
+    xmin, xmax, ymin, ymax = box[0] * x_div, box[1] * x_div, box[2], box[3]
     mode = st.session_state["s1_mode"]
     if mode == "fit":
         if xmax > xmin:
@@ -407,9 +414,18 @@ def render_clean_fit_stage(compounds, on_next_stage):
                 on_change=_on_squared_change,
             )
             st.checkbox(
-                "100nm uncertainty (error bars, fit band, CSV error columns)",
+                "Plot log time (s)",
+                key="s1_log_x",
+            )
+            st.checkbox(
+                "100nm uncertainty (fit band, CSV error columns)",
                 key="s1_use_err",
             )
+            if st.session_state["s1_use_err"]:
+                st.checkbox(
+                    "Show ±100nm point error bars on scatter",
+                    key="s1_show_point_err",
+                )
             f1, f2 = st.columns(2)
             f1.text_input("Fit from (s)", key="s1_fit_lo", placeholder="start")
             f2.text_input("to (s)", key="s1_fit_hi", placeholder="end")
@@ -484,6 +500,7 @@ def render_clean_fit_stage(compounds, on_next_stage):
             )
             st.session_state["s1_store"] = PointStore(t, r)
             st.session_state["s1_fit"] = None
+            st.session_state["s1_fit_error"] = None
             _on_reset_zoom()
             st.session_state["s1_status"] = (
                 f"Loaded {len(t):,} points from {len(files)} file(s) in {time.perf_counter() - started:.2f} s; "
@@ -614,13 +631,16 @@ def _render_stage1_plot_fragment(compounds):
 
         with ax_col:
             x1, x2, y1, y2 = st.columns(4)
-            x1.text_input("X min", key="s1_xmin", placeholder="auto")
-            x2.text_input("X max", key="s1_xmax", placeholder="auto")
+            x1.text_input("X min (s)", key="s1_xmin", placeholder="auto")
+            x2.text_input("X max (s)", key="s1_xmax", placeholder="auto")
             y1.text_input("Y min", key="s1_ymin", placeholder="auto")
             y2.text_input("Y max", key="s1_ymax", placeholder="auto")
 
     st.caption(st.session_state["s1_status"])
-    st.markdown(f"**{st.session_state['s1_fit_text']}**")
+    if st.session_state.get("s1_fit_error"):
+        st.error(st.session_state["s1_fit_error"])
+    elif st.session_state["s1_fit_text"]:
+        st.markdown(f"**{st.session_state['s1_fit_text']}**")
 
     try:
         limits = parse_limits([st.session_state[k] for k in ("s1_xmin", "s1_xmax", "s1_ymin", "s1_ymax")])
@@ -629,7 +649,7 @@ def _render_stage1_plot_fragment(compounds):
         limits = (None, None, None, None)
 
     factor = _factor_for(compounds, st.session_state["s1_compound"])
-    fig = build_stage1_figure(
+    fig, x_div = build_stage1_figure(
         store=st.session_state["s1_store"],
         fit=st.session_state["s1_fit"],
         squared=st.session_state["s1_squared"],
@@ -641,7 +661,10 @@ def _render_stage1_plot_fragment(compounds):
         mode=st.session_state["s1_mode"],
         limits=limits,
         nonce=st.session_state["s1_nonce"],
+        show_point_err=st.session_state["s1_show_point_err"],
+        log_x=st.session_state["s1_log_x"],
     )
+    st.session_state["s1_x_div"] = x_div
 
     st.plotly_chart(
         fig,

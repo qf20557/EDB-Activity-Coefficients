@@ -4,7 +4,7 @@
     "molar_mass_g_mol": 104.061,
     "refractive_index": 1.478
   },
-  "tween 20": {
+  "tween-20": {
     "density_g_ml": 1.095,
     "molar_mass_g_mol": 1227.53,
     "refractive_index": 1.468
@@ -19,7 +19,7 @@
     "molar_mass_g_mol": 139.11,
     "refractive_index": 1.572
   },
-  "triton X-100": {
+  "triton x-100": {
     "density_g_ml": 1.07,
     "molar_mass_g_mol": 636.0,
     "refractive_index": 1.468
@@ -34,7 +34,7 @@
     "molar_mass_g_mol": 118.09,
     "refractive_index": 1.4304
   },
-  "glutaric Acid": {
+  "glutaric acid": {
     "density_g_ml": 1.424,
     "molar_mass_g_mol": 132.115,
     "refractive_index": 1.41878
@@ -43,5 +43,30 @@
     "density_g_ml": 1.4105,
     "molar_mass_g_mol": 132.11,
     "refractive_index": 1.474
+  },
+  "2-methylglutaric acid": {
+    "density_g_ml": 1.33,
+    "molar_mass_g_mol": 146.14,
+    "refractive_index": 1.4336
+  },
+  "water:ethanol": {
+    "density_g_ml": 0.9139,
+    "molar_mass_g_mol": 25.902,
+    "refractive_index": 1.3634
+  },
+  "4-nitrocatechol": {
+    "density_g_ml": 1.555,
+    "molar_mass_g_mol": 155.11,
+    "refractive_index": 1.5423
+  },
+  "2-nitrobenzoic acid": {
+    "density_g_ml": 1.575,
+    "molar_mass_g_mol": 167.12,
+    "refractive_index": 1.628
+  },
+  "2-nitrobenzaldehyde": {
+    "density_g_ml": 1.284,
+    "molar_mass_g_mol": 151.12,
+    "refractive_index": 1.58
   }
 }

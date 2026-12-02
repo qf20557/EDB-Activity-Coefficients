@@ -127,12 +127,13 @@ def _load_numba():
         return count, sum_t, sum_y, sum_yy
 
     @nb.njit(cache=True, parallel=True)
-    def nb_project_parallel(t, r, keep, start, stop, x_lo, x_hi, y_lo, y_hi, scale, squared, width, height):
+    def nb_project_parallel(t, r, keep, start, stop, x_lo, x_hi, y_lo, y_hi, scale, squared, log_x, width, height):
         n_total = stop - start
         n_chunks = 4 if n_total >= 1_000_000 else 1
         grids = np.zeros((n_chunks, height, width), dtype=np.int32)
         vis_counts = np.zeros(n_chunks, dtype=np.int64)
-        inv_x = (width - 1) / (x_hi - x_lo)
+        log_lo = math.log10(x_lo) if log_x else 0.0
+        inv_x = (width - 1) / ((math.log10(x_hi) - log_lo) if log_x else (x_hi - x_lo))
         inv_y = (height - 1) / (y_hi - y_lo)
         h1 = height - 1
         for c in nb.prange(n_chunks):
@@ -144,13 +145,13 @@ def _load_numba():
                 if not keep[i]:
                     continue
                 ti = t[i]
-                if ti < x_lo or ti > x_hi:
+                if ti < x_lo or ti > x_hi or (log_x and ti <= 0.0):
                     continue
                 ri = r[i] * scale
                 yi = ri * ri if squared else ri
                 if yi < y_lo or yi > y_hi:
                     continue
-                px = int((ti - x_lo) * inv_x + 0.5)
+                px = int(((math.log10(ti) - log_lo) if log_x else (ti - x_lo)) * inv_x + 0.5)
                 py = h1 - int((yi - y_lo) * inv_y + 0.5)
                 if 0 <= px < width and 0 <= py < height:
                     g[py, px] += 1
@@ -164,20 +165,21 @@ def _load_numba():
         return out, total_vis
 
     @nb.njit(cache=True)
-    def nb_error_envelope(t, r, keep, start, stop, x_lo, x_hi, y_lo, y_hi, scale, sigma, squared, width, height):
-        """Per-column [py_top, py_bot] pixel span of [r*scale - sigma, r*scale + sigma] across all visible points."""
-        col_top = np.full(width, height, dtype=np.int32)
-        col_bot = np.full(width, -1, dtype=np.int32)
-        inv_x = (width - 1) / (x_hi - x_lo)
+    def nb_error_bars_mask(t, r, keep, start, stop, x_lo, x_hi, y_lo, y_hi, scale, sigma, squared, log_x, width, height):
+        """Per-point vertical uncertainty mask: marks ONLY each point's own [r*scale - sigma, r*scale + sigma]
+        pixel span via a column difference array, never drawing connecting lines across gaps between separate points."""
+        diff = np.zeros((height + 1, width), dtype=np.int32)
+        log_lo = math.log10(x_lo) if log_x else 0.0
+        inv_x = (width - 1) / ((math.log10(x_hi) - log_lo) if log_x else (x_hi - x_lo))
         inv_y = (height - 1) / (y_hi - y_lo)
         h1 = height - 1
         for i in range(start, stop):
             if not keep[i]:
                 continue
             ti = t[i]
-            if ti < x_lo or ti > x_hi:
+            if ti < x_lo or ti > x_hi or (log_x and ti <= 0.0):
                 continue
-            px = int((ti - x_lo) * inv_x + 0.5)
+            px = int(((math.log10(ti) - log_lo) if log_x else (ti - x_lo)) * inv_x + 0.5)
             if px < 0 or px >= width:
                 continue
             ri = r[i] * scale
@@ -193,11 +195,48 @@ def _load_numba():
                 py_top = 0
             if py_bot > h1:
                 py_bot = h1
-            if py_top < col_top[px]:
-                col_top[px] = py_top
-            if py_bot > col_bot[px]:
-                col_bot[px] = py_bot
-        return col_top, col_bot
+            if py_top <= py_bot:
+                diff[py_top, px] += 1
+                diff[py_bot + 1, px] -= 1
+        mask = np.zeros((height, width), dtype=np.bool_)
+        for px in range(width):
+            acc = 0
+            for py in range(height):
+                acc += diff[py, px]
+                if acc > 0:
+                    mask[py, px] = True
+        return mask
+
+    @nb.njit(cache=True)
+    def nb_stamp_cross(grid, size):
+        """Stamp a crisp `size x size` diagonal 'x' cross marker around every hit pixel in `grid`."""
+        h, w = grid.shape
+        out = np.zeros((h, w), dtype=np.float32)
+        half = size // 2
+        max_k = 4 * half + 1
+        dys = np.empty(max_k, dtype=np.int32)
+        dxs = np.empty(max_k, dtype=np.int32)
+        dys[0] = 0
+        dxs[0] = 0
+        n_off = 1
+        for d in range(1, half + 1):
+            dys[n_off], dxs[n_off] = d, d
+            dys[n_off + 1], dxs[n_off + 1] = -d, -d
+            dys[n_off + 2], dxs[n_off + 2] = d, -d
+            dys[n_off + 3], dxs[n_off + 3] = -d, d
+            n_off += 4
+        for y in range(h):
+            for x in range(w):
+                val = grid[y, x]
+                if val <= 0:
+                    continue
+                fval = float(val)
+                for k in range(n_off):
+                    yy = y + dys[k]
+                    xx = x + dxs[k]
+                    if 0 <= yy < h and 0 <= xx < w and fval > out[yy, xx]:
+                        out[yy, xx] = fval
+        return out
 
     _NB_KERNELS = dict(
         is_sorted=nb_is_sorted,
@@ -206,7 +245,8 @@ def _load_numba():
         scan_fit_range=nb_scan_fit_range,
         bin_trace=nb_bin_trace,
         project=nb_project_parallel,
-        error_envelope=nb_error_envelope,
+        error_bars_mask=nb_error_bars_mask,
+        stamp_cross=nb_stamp_cross,
     )
     return _NB_KERNELS
 
@@ -313,10 +353,10 @@ def scan_and_bin_trace(trace, lo, hi, scale, max_bins):
     return None
 
 
-def project_points_fast(trace, x_lo, x_hi, y_lo, y_hi, scale=1.0, squared=False,
+def project_points_fast(trace, x_lo, x_hi, y_lo, y_hi, scale=1.0, squared=False, log_x=False,
                         width=config.RASTER_WIDTH, height=config.RASTER_HEIGHT):
     """Project ALL retained points of `trace` inside [x_lo, x_hi] x [y_lo, y_hi] onto a (height, width) count grid."""
-    if x_hi <= x_lo or y_hi <= y_lo or trace.count == 0:
+    if x_hi <= x_lo or y_hi <= y_lo or trace.count == 0 or (log_x and x_lo <= 0.0):
         return np.zeros((height, width), dtype=np.int32), 0
     start, stop = trace.window(x_lo, x_hi)
     if stop <= start:
@@ -326,13 +366,14 @@ def project_points_fast(trace, x_lo, x_hi, y_lo, y_hi, scale=1.0, squared=False,
         grid, vis = nb_k["project"](
             trace.t, trace.r, trace.keep, start, stop,
             float(x_lo), float(x_hi), float(y_lo), float(y_hi),
-            float(scale), bool(squared), int(width), int(height),
+            float(scale), bool(squared), bool(log_x), int(width), int(height),
         )
         return grid, int(vis)
 
     # Pure-NumPy chunked fallback (also plots 100% of points, zero decimation)
     grid = np.zeros((height, width), dtype=np.int32)
-    inv_x = (width - 1) / (x_hi - x_lo)
+    log_lo = math.log10(x_lo) if log_x else 0.0
+    inv_x = (width - 1) / ((math.log10(x_hi) - log_lo) if log_x else (x_hi - x_lo))
     inv_y = (height - 1) / (y_hi - y_lo)
     h1 = height - 1
     vis = 0
@@ -341,41 +382,53 @@ def project_points_fast(trace, x_lo, x_hi, y_lo, y_hi, scale=1.0, squared=False,
         rs = rr * scale
         yy = rs * rs if squared else rs
         m = (yy >= y_lo) & (yy <= y_hi)
+        if log_x:
+            m &= tt > 0.0
         if not m.any():
             continue
         if not m.all():
             tt, yy = tt[m], yy[m]
-        px = np.clip(((tt - x_lo) * inv_x + 0.5).astype(np.int64), 0, width - 1)
+        x_coord = (np.log10(tt) - log_lo) if log_x else (tt - x_lo)
+        px = np.clip((x_coord * inv_x + 0.5).astype(np.int64), 0, width - 1)
         py = np.clip(h1 - ((yy - y_lo) * inv_y + 0.5).astype(np.int64), 0, h1)
         np.add.at(flat_grid, py * width + px, 1)
         vis += len(tt)
     return grid, vis
 
 
-def error_envelope_fast(trace, x_lo, x_hi, y_lo, y_hi, scale, sigma, squared,
-                        width=config.RASTER_WIDTH, height=config.RASTER_HEIGHT):
-    """Per-column [top, bot] pixel indices for vertical uncertainty bars across all visible points."""
+def error_bars_mask_fast(trace, x_lo, x_hi, y_lo, y_hi, scale, sigma, squared, log_x=False,
+                         width=config.RASTER_WIDTH, height=config.RASTER_HEIGHT):
+    """Boolean (height, width) mask covering each visible point's own vertical ±sigma bar without bridging gaps."""
+    if x_hi <= x_lo or y_hi <= y_lo or sigma <= 0 or (log_x and x_lo <= 0.0):
+        return None
     start, stop = trace.window(x_lo, x_hi)
-    if stop <= start or sigma <= 0:
+    if stop <= start:
         return None
     nb_k = _load_numba()
     if nb_k:
-        return nb_k["error_envelope"](
+        return nb_k["error_bars_mask"](
             trace.t, trace.r, trace.keep, start, stop,
             float(x_lo), float(x_hi), float(y_lo), float(y_hi),
-            float(scale), float(sigma), bool(squared), int(width), int(height),
+            float(scale), float(sigma), bool(squared), bool(log_x), int(width), int(height),
         )
-    col_top = np.full(width, height, dtype=np.int32)
-    col_bot = np.full(width, -1, dtype=np.int32)
-    inv_x = (width - 1) / (x_hi - x_lo)
+    diff = np.zeros((height + 1, width), dtype=np.int32)
+    log_lo = math.log10(x_lo) if log_x else 0.0
+    inv_x = (width - 1) / ((math.log10(x_hi) - log_lo) if log_x else (x_hi - x_lo))
     inv_y = (height - 1) / (y_hi - y_lo)
     h1 = height - 1
     for tt, rr in trace.blocks(x_lo, x_hi):
-        px = ((tt - x_lo) * inv_x + 0.5).astype(np.int64)
+        if log_x:
+            pos = tt > 0.0
+            if not pos.any():
+                continue
+            if not pos.all():
+                tt, rr = tt[pos], rr[pos]
+        x_coord = (np.log10(tt) - log_lo) if log_x else (tt - x_lo)
+        px = (x_coord * inv_x + 0.5).astype(np.int64)
         valid_x = (px >= 0) & (px < width)
         if not valid_x.any():
             continue
-        tt, rr, px = tt[valid_x], rr[valid_x] * scale, px[valid_x]
+        rr, px = rr[valid_x] * scale, px[valid_x]
         ylo = np.clip(rr - sigma, 0.0, None)
         yhi = rr + sigma
         if squared:
@@ -386,6 +439,23 @@ def error_envelope_fast(trace, x_lo, x_hi, y_lo, y_hi, scale, sigma, squared,
         px = px[vis]
         py_top = np.clip(h1 - ((np.minimum(yhi[vis], y_hi) - y_lo) * inv_y + 0.5).astype(np.int32), 0, h1)
         py_bot = np.clip(h1 - ((np.maximum(ylo[vis], y_lo) - y_lo) * inv_y + 0.5).astype(np.int32), 0, h1)
-        np.minimum.at(col_top, px, py_top)
-        np.maximum.at(col_bot, px, py_bot)
-    return col_top, col_bot
+        np.add.at(diff, (py_top, px), 1)
+        np.add.at(diff, (py_bot + 1, px), -1)
+    return np.cumsum(diff[:-1, :], axis=0) > 0
+
+
+def stamp_cross_fast(grid, size=5):
+    """Stamp a crisp `size x size` diagonal 'x' cross marker around every hit pixel in `grid`."""
+    nb_k = _load_numba()
+    if nb_k:
+        return nb_k["stamp_cross"](grid, int(size))
+    h, w = grid.shape
+    half = int(size) // 2
+    pad = np.pad(grid.astype(np.float32), half, mode="constant")
+    out = pad[half:half + h, half:half + w].copy()
+    for d in range(1, half + 1):
+        out = np.maximum(out, pad[half + d:half + d + h, half + d:half + d + w])
+        out = np.maximum(out, pad[half - d:half - d + h, half - d:half - d + w])
+        out = np.maximum(out, pad[half + d:half + d + h, half - d:half - d + w])
+        out = np.maximum(out, pad[half - d:half - d + h, half + d:half + d + w])
+    return out

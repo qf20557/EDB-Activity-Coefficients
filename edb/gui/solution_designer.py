@@ -4,12 +4,13 @@ import math
 import streamlit as st
 
 from ..compounds import load_compounds
+from ..presets import load_solution_presets
 from .widgets import match_compound
 
 DEFAULT_COMPOUNDS = {
-    "Malonic acid": {"molar_mass_g_mol": 104.061, "density_g_ml": 1.600},
-    "Tween 20": {"molar_mass_g_mol": 1227.53, "density_g_ml": 1.095},
-    "Water": {"molar_mass_g_mol": 18.01528, "density_g_ml": 0.997},
+    "malonic acid": {"molar_mass_g_mol": 104.061, "density_g_ml": 1.600},
+    "tween-20": {"molar_mass_g_mol": 1227.53, "density_g_ml": 1.095},
+    "water": {"molar_mass_g_mol": 18.01528, "density_g_ml": 0.997},
 }
 
 MODE_DRY = "Dry binary formulation (A + B)"
@@ -91,6 +92,24 @@ def compute_solution_summary(compounds, mode, name_a, name_b, name_s, basis, fra
     return "\n".join(lines)
 
 
+def _apply_sd_preset(preset, compounds):
+    st.session_state["sd_mode"] = MODE_PRESET
+    st.session_state["sd_comp_a"] = match_compound(compounds, preset["volatile"])
+    st.session_state["sd_comp_b"] = match_compound(compounds, preset["involatile"])
+    st.session_state["sd_solvent"] = match_compound(compounds, preset["solvent"])
+    st.session_state["sd_mass_a"] = preset["mass_a"]
+    st.session_state["sd_mass_b"] = preset["mass_b"]
+    st.session_state["sd_solvent_mass"] = preset["mass_s"]
+    if preset["mole_fraction"]:
+        st.session_state["sd_basis"] = "Mole fraction"
+        st.session_state["sd_fraction"] = preset["mole_fraction"]
+    try:
+        total = float(preset["mass_a"]) + float(preset["mass_b"])
+        st.session_state["sd_total_mass"] = f"{total:.6g}"
+    except ValueError:
+        pass
+
+
 def render_solution_designer(compounds=None):
     if not compounds:
         try:
@@ -102,9 +121,9 @@ def render_solution_designer(compounds=None):
     names = sorted(compounds)
     defaults = {
         "sd_mode": MODE_DRY,
-        "sd_comp_a": match_compound(compounds, "Malonic acid"),
-        "sd_comp_b": match_compound(compounds, "Tween 20"),
-        "sd_solvent": match_compound(compounds, "Water"),
+        "sd_comp_a": match_compound(compounds, "malonic acid"),
+        "sd_comp_b": match_compound(compounds, "tween-20"),
+        "sd_solvent": match_compound(compounds, "water"),
         "sd_basis": "Mole fraction",
         "sd_fraction": "0.300",
         "sd_total_mass": "10.000",
@@ -117,10 +136,33 @@ def render_solution_designer(compounds=None):
         if k not in st.session_state:
             st.session_state[k] = v
 
+    presets, preset_err = [], None
+    try:
+        presets = load_solution_presets()
+    except Exception as err:
+        preset_err = str(err)
+
     col_form, col_out = st.columns([1.1, 1.1], gap="large")
     with col_form:
         with st.container(border=True):
-            st.markdown("##### Droplet Solution Formulation")
+            h1, h2 = st.columns([1.6, 1.0], vertical_alignment="center")
+            h1.markdown("##### Droplet Solution Formulation")
+            with h2:
+                with st.popover("Select Preset", width="stretch"):
+                    if preset_err:
+                        st.error(preset_err)
+                    elif not presets:
+                        st.caption("No presets found in Activity Coefficient Solutions.xlsx.")
+                    else:
+                        st.caption("Choose a solution from Activity Coefficient Solutions.xlsx:")
+                        for idx, preset in enumerate(presets):
+                            st.button(
+                                preset["label"],
+                                key=f"sd_preset_{idx}",
+                                on_click=_apply_sd_preset,
+                                args=(preset, compounds),
+                                width="stretch",
+                            )
             mode = st.selectbox("Formulation mode", MODES, key="sd_mode")
             st.selectbox("Component A", names, key="sd_comp_a")
             if mode != MODE_SINGLE:
