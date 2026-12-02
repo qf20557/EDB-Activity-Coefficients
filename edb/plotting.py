@@ -42,7 +42,7 @@ def band(ax, x, lower, upper, keep, color, alpha, label, zorder=1):
     ax.fill_between(x[keep][order], lo, hi, color=color, alpha=alpha, linewidth=0, zorder=zorder, label=label)
 
 
-def pvap_band(ax, x, unc, keep, color="grey", alpha=0.25, label="p_vap range"):
+def pvap_band(ax, x, unc, keep, color="grey", alpha=0.25, label="$P^*$ uncertainty"):
     """Systematic p_vap range as a light band behind the points (sorted by MFS)."""
     band(ax, x, unc["lower"], unc["upper"], keep, color, alpha, label)
 
